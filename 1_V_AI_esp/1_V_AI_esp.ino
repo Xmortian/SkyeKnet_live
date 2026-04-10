@@ -43,6 +43,14 @@ bool isAIPlaying = true; // TRUE for AI mode
 #include <HTTPClient.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <DNSServer.h>
+
+const byte DNS_PORT = 53;
+DNSServer dnsServer;
+WebServer configServer(80);  // rename to avoid conflict with any future server var
+Preferences preferences;
+
+bool configMode = false;
 
 
 
@@ -51,8 +59,11 @@ bool isAIPlaying = true; // TRUE for AI mode
 
 
 // WiFi Credentials (Wokwi)
-const char* ssid = "||Anonymous HQ||";
-const char* password = "1223334444";
+String ssid = "";
+String password = "";
+String pass = "";        // alias used by portal functions
+String gameMode = "pva";
+String difficulty = "medium";
 const char* api_url = "https://chess-api.com/v1";
 
 const int MUX_S0 = 4;
@@ -302,61 +313,57 @@ void getAIMove() {
 
   displayStaticInfo("SkyeKnet is", "Thinking...");
 
+  // Difficulty Mapping
+  int depth = (difficulty == "hard") ? 18 : (difficulty == "easy") ? 8 : 13;
+
   HTTPClient http;
   http.begin(api_url);
   http.addHeader("Content-Type", "application/json");
   http.setTimeout(30000);
 
-  // Generate FEN FIRST, then build request
   String fen = generateFEN();
-  Serial.println("Sending FEN to SkyeKnet: " + fen);
+  
+  // --- ADDED FOR SERIAL MONITOR ---
+  Serial.println("\n--- SkyeKnet AI Request ---");
+  Serial.print("Difficulty: "); Serial.println(difficulty);
+  Serial.print("Sending FEN: "); Serial.println(fen);
+  // ---------------------------------
 
-  StaticJsonDocument<256> requestDoc;
+  StaticJsonDocument<512> requestDoc;
   requestDoc["fen"] = fen;
+  requestDoc["depth"] = depth;
+  requestDoc["variant"] = "standard";
 
   String requestBody;
   serializeJson(requestDoc, requestBody);
 
-  int httpResponseCode = -1;
-int retries = 0;
-while (httpResponseCode <= 0 && retries < 3) {
-  if (retries > 0) {
-    Serial.print("Retrying... attempt ");
-    Serial.println(retries + 1);
-    delay(2000);
-    http.end();
-    http.begin(api_url);
-    http.addHeader("Content-Type", "application/json");
-    http.setTimeout(30000);
-  }
-  httpResponseCode = http.POST(requestBody);
-  retries++;
-}
+  int httpResponseCode = http.POST(requestBody);
 
-  if (httpResponseCode > 0) {
+  if (httpResponseCode == 200) {
     String response = http.getString();
+    
+    // --- ADDED FOR SERIAL MONITOR ---
     Serial.println("Raw API Response: " + response);
+    // ---------------------------------
 
     DynamicJsonDocument responseDoc(2048);
     DeserializationError error = deserializeJson(responseDoc, response);
 
     if (!error) {
-      JsonObject bestMove;
-
-      if (responseDoc.is<JsonArray>()) {
-        bestMove = responseDoc[0];
-      } else if (responseDoc.is<JsonObject>()) {
-        bestMove = responseDoc.as<JsonObject>();
-      }
+      JsonObject bestMove = responseDoc.as<JsonObject>();
+      if (responseDoc.is<JsonArray>()) bestMove = responseDoc[0];
 
       if (!bestMove.isNull() && bestMove.containsKey("from")) {
         aiMoveFrom = bestMove["from"].as<String>();
         aiMoveTo = bestMove["to"].as<String>();
-
+        
+        // --- THIS RESTORES THE "TARGET LOCKED" LOG ---
+        Serial.println("--- Move Found! ---");
         Serial.print("Target Locked: ");
         Serial.print(aiMoveFrom);
         Serial.print(" -> ");
         Serial.println(aiMoveTo);
+        // ---------------------------------------------
 
         showAIMove();
         waitingForAIMove = true;
@@ -365,21 +372,14 @@ while (httpResponseCode <= 0 && retries < 3) {
           playAIDialogue(aiRandomLines[random(0, 8)], false);
         }
       } else {
-        Serial.println("JSON structure unexpected or move not found.");
-        displayStaticInfo("AI Error", "Move Missing");
+        Serial.println("Error: Move object not found in JSON.");
       }
     } else {
-      Serial.print("JSON Deserialization failed: ");
-      Serial.println(error.c_str());
-      displayStaticInfo("AI Error", "Parse Fail");
+      Serial.print("JSON Parse Error: "); Serial.println(error.c_str());
     }
   } else {
-    Serial.print("HTTP Request failed. Error code: ");
-    Serial.println(httpResponseCode);
-    if (httpResponseCode == -1) displayStaticInfo("AI Error", "Timeout/Link");
-    else displayStaticInfo("AI Error", "API Down");
+    Serial.print("HTTP Error: "); Serial.println(httpResponseCode);
   }
-
   http.end();
 }
 void setSquareColor(int row, int col, CRGB color) {
@@ -1113,7 +1113,156 @@ else if (cmd == "PB") {
     Serial.println("Not Black's turn!");
   }
 }
+else if (cmd == "PORTAL") {
+    preferences.begin("chess-cfg", false);
+    preferences.remove("ssid");
+    preferences.remove("pass");
+    preferences.end();
+    ssid = "";
+    password = "";
+    Serial.println("WiFi credentials wiped. Restarting into config portal...");
+    delay(500);
+    ESP.restart();
+}
   }
+}
+// HTML with Background Saving + Test Button
+const char* htmlPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SkyeKnet Setup</title>
+    <style>
+        body { background: #121212; color: white; font-family: sans-serif; text-align: center; padding: 20px; }
+        .card { background: #1e1e1e; padding: 20px; border-radius: 15px; max-width: 350px; margin: auto; box-shadow: 0 10px 20px rgba(0,0,0,0.5); }
+        .segment { margin-bottom: 20px; padding: 10px; border-top: 1px solid #333; text-align: left; }
+        .label { color: #00ff88; font-size: 0.8rem; font-weight: bold; text-transform: uppercase; }
+        input, select, button { width: 100%; padding: 12px; margin: 8px 0; border-radius: 5px; border: none; box-sizing: border-box; font-size: 16px; }
+        button { background: #00ff88; font-weight: bold; cursor: pointer; color: black; }
+        .game-btn { background: #00d4ff; }
+        .test-btn { background: #ff9f00; margin-top: 10px; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h2>SkyeKnet Setup</h2>
+           <h3>🤖 Smart Chess Board 🤖</h3>
+        <div class="segment">
+            <span class="label">Network</span>
+            <form onsubmit="saveData(event, '/save-wifi')">
+                <input name="ssid" placeholder="WiFi Name" required>
+                <input name="pass" type="password" placeholder="Password" required>
+                <button type="submit">Save WiFi</button>
+            </form>
+        </div>
+        <div class="segment">
+            <span class="label">Game Config</span>
+            <form onsubmit="saveData(event, '/save-game')">
+                <select name="mode"><option value="pva">Player v AI</option><option value="pvp">Player v Player</option></select>
+                <select name="difficulty"><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select>
+                <button type="submit" class="game-btn">Save Settings</button>
+            </form>
+        </div>
+        <button class="test-btn" onclick="testConnection()">Test Router Connection</button>
+        <p id="status" style="font-size: 0.9rem; color: #aaa;"></p>
+    </div>
+    <script>
+    function saveData(event, url) {
+        event.preventDefault();
+        const formData = new FormData(event.target);
+        fetch(url, { method: 'POST', body: formData })
+            .then(response => { if(response.ok) alert('Settings Saved to ESP32 Flash!'); });
+    }
+    function testConnection() {
+        document.getElementById('status').innerText = "Testing... Check Serial Monitor";
+        fetch('/test-wifi');
+    }
+    </script>
+</body>
+</html>
+)rawliteral";
+
+// Function to print exactly what is in memory
+void printCurrentSettings() {
+    preferences.begin("chess-cfg", true);
+    ssid = preferences.getString("ssid", "None");
+    pass = preferences.getString("pass", "None");
+    gameMode = preferences.getString("mode", "None");
+    difficulty = preferences.getString("diff", "None");
+    preferences.end();
+
+    Serial.println("\n--- Current Stored Settings ---");
+    Serial.print("SSID: "); Serial.println(ssid);
+    Serial.print("PASS: "); Serial.println(password);
+    Serial.print("MODE: "); Serial.println(gameMode);
+    Serial.print("DIFF: "); Serial.println(difficulty);
+    Serial.println("-------------------------------\n"); 
+
+}
+
+void handleSaveGame() {
+    preferences.begin("chess-cfg", false);
+    preferences.putString("mode", configServer.arg("mode"));
+    preferences.putString("diff", configServer.arg("difficulty"));
+    preferences.end();
+
+    // Also apply to runtime variables
+    gameMode = configServer.arg("mode");
+    difficulty = configServer.arg("difficulty");
+    isAIPlaying = (gameMode != "pvp");
+
+    configServer.send(200, "text/plain", "OK");
+}
+void handleSaveWifi() {
+    preferences.begin("chess-cfg", false);
+    preferences.putString("ssid", configServer.arg("ssid"));
+    preferences.putString("pass", configServer.arg("pass"));
+    preferences.end();
+
+    ssid     = configServer.arg("ssid");
+    password = configServer.arg("pass");
+
+    configServer.send(200, "text/plain", "OK");
+    printCurrentSettings();
+    
+    Serial.println("WiFi saved! Rebooting into chess mode...");
+    delay(1000);
+    ESP.restart();  // <-- this is the fix
+}
+void handleTestWifi() {
+    configServer.send(200, "text/plain", "Testing");
+    Serial.println("\n[WIFI] Attempting to connect to router...");
+    
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.begin(ssid.c_str(), password.c_str());
+    
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+        delay(500);
+        Serial.print(".");
+        attempts++;
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("\n[SUCCESS] Connected to WiFi!");
+        Serial.print("IP Address: "); Serial.println(WiFi.localIP());
+        WiFi.disconnect();
+    } else {
+        Serial.println("\n[FAILED] Could not connect. Check SSID/Password.");
+    }
+}
+void loadConfig() {
+    preferences.begin("chess-cfg", true);
+    ssid       = preferences.getString("ssid", "");
+    password   = preferences.getString("pass", "");
+    gameMode   = preferences.getString("mode", "pva");
+    difficulty = preferences.getString("diff", "medium");
+    preferences.end();
+
+    isAIPlaying = (gameMode != "pvp");
+
+    Serial.println("Loaded config — SSID: " + ssid + " | Mode: " + gameMode);
 }
 
 void setup() {
@@ -1121,22 +1270,7 @@ void setup() {
   delay(100);
   Wire.begin(8, 9);
 
-  Serial.println("Connecting to WiFi...");
-  WiFi.begin(ssid, password);
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
-  
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\nWiFi Connected!");
-    Serial.println("IP: " + WiFi.localIP().toString());
-  } else {
-    Serial.println("\nWiFi Failed!");
-  }
-
+  // Hardware init first
   FastLED.addLeds<WS2812B, LED_PIN, GRB>(leds, LED_COUNT);
   FastLED.setBrightness(BRIGHTNESS);
   FastLED.clear();
@@ -1149,8 +1283,11 @@ void setup() {
   pinMode(MUX_EN, OUTPUT);
   pinMode(BTN_P1, INPUT_PULLUP);
   pinMode(BTN_P2, INPUT_PULLUP);
-  
   digitalWrite(MUX_EN, LOW);
+
+  for (int i = 0; i < 4; i++) {
+    pinMode(sigPins[i], INPUT_PULLUP);
+  }
 
   display1.setBrightness(0x0f);
   display2.setBrightness(0x0f);
@@ -1158,8 +1295,56 @@ void setup() {
   lcd.init();
   lcd.backlight();
   lcd.createChar(0, pawn);
-
   scrollCredits();
+
+  // Load saved config from flash
+  loadConfig();
+
+  if (ssid == "") {
+    // No credentials saved — launch captive portal
+    configMode = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("SkyeKnet_Setup", "chess123");
+    dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+
+    configServer.on("/", []() { configServer.send(200, "text/html", htmlPage); });
+    configServer.on("/save-wifi", HTTP_POST, handleSaveWifi);
+    configServer.on("/save-game", HTTP_POST, handleSaveGame);
+    configServer.on("/test-wifi", handleTestWifi);
+    configServer.onNotFound([]() {
+      configServer.sendHeader("Location", "http://" + WiFi.softAPIP().toString(), true);
+      configServer.send(302, "text/plain", "");
+    });
+    configServer.begin();
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Connect to WiFi:");
+    lcd.setCursor(0, 1);
+    lcd.print("SkyeKnet_Setup");
+
+    Serial.println("No WiFi saved. Config portal active.");
+    Serial.println("Connect to: SkyeKnet_Setup | Pass: chess123");
+    return; // skip rest of setup until configured
+  }
+
+  // Credentials exist — connect normally
+  configMode = false;
+  Serial.println("Connecting to WiFi...");
+  WiFi.begin(ssid.c_str(), password.c_str());
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi Connected!");
+    Serial.println("IP: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("\nWiFi Failed! Chess still works, AI moves won't.");
+  }
 
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -1172,12 +1357,8 @@ void setup() {
   if (isAIPlaying) {
     playAIDialogue(aiGreetings[random(0, 2)], true);
   }
-  
-  updateClock();
 
-  for (int i = 0; i < 4; i++) {
-    pinMode(sigPins[i], INPUT_PULLUP);
-  }
+  updateClock();
 
   for (int row = 0; row < 8; row++){
     for (int col = 0; col < 8; col++){
@@ -1197,17 +1378,22 @@ void setup() {
       }
     }
   }
-  
+
   Serial.println("Playing startup animation...");
   fireworkAnimation();
   delay(500);
-  
+
   Serial.println("Board ready! AI mode initialized.");
   Serial.println("WHITE's turn to move (YOU).");
   Serial.println("Type 'FEN' to see board state, 'AI' to test AI move");
 }
 
 void loop() {
+  if (configMode) {
+    dnsServer.processNextRequest();
+    configServer.handleClient();
+    return;  // skip all chess logic until configured
+}
   unsigned long currentMillis = millis();
   
   // 1. Handle button presses for clock control AND move confirmation
@@ -1279,6 +1465,8 @@ void loop() {
       blackKingMoved = false;
       blackRookKingsideMoved = false;
       blackRookQueensideMoved = false;
+      // Clear saved WiFi to force config portal on next boot
+      
       
       enPassantCol = -1;
       enPassantRow = -1;

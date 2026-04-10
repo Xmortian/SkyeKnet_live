@@ -29,7 +29,7 @@ Confirmation sampling — read each switch 3 times in quick succession (maybe 5m
 State hysteresis — a square only transitions from "occupied" to "empty" if it reads empty for several consecutive loop iterations, not just one. Same for empty to occupied. This is your last line of defense against slow drift or weak magnets near the edge of detection range.
 Practical recommendation for your specific setup:
 Reed switches are actually less bouncy than mechanical push buttons — typically 5–15ms. So a simple 20ms temporal debounce per-square is probably sufficient. The confirmation sampling adds maybe 15ms of latency which is imperceptible to a human chess player but eliminates virtually all false reads.
-/// Bug of LED sequece has, need fixing
+/// Bug of LED sequece has, need fixing (fixed)
  
  * Uppercase = White pieces (RNBQKP)
  * Lowercase = Black pieces (rnbqkp)
