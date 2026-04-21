@@ -1,4 +1,5 @@
 
+
  
 // if lichess not work; Need to implement difficulty matrix, either through website or other methods ( done )
 // FEN breaks when castling ( works now )
@@ -20,12 +21,14 @@
 //Practical recommendation for your specific setup:
 //Reed switches are actually less bouncy than mechanical push buttons — typically 5–15ms. So a simple 20ms temporal debounce per-square is probably sufficient. The confirmation sampling adds maybe 15ms of latency which is imperceptible to a human chess player but eliminates virtually all false reads.
 /// Bug of LED sequece has, need fixing (fixed)
+// Enpassant pawn when no enpassant 
+// Need to change LED colors from gzeen as they are identical with the board color
 
 #define NUM_ROWS 8
 #define NUM_COLS 8
 #define LED_COUNT 136
 #define LEDS_PER_ROW 17
-#define BRIGHTNESS 50
+#define BRIGHTNESS 200
 #define LED_PIN 2
 #define BUZZER_PIN 18 
 #define WOKWI_TEST_MODE true
@@ -53,7 +56,7 @@ bool isAIPlaying = true; // TRUE for AI mode
 
 const byte DNS_PORT = 53;
 DNSServer dnsServer;
-WebServer configServer(80);  // rename to avoid conflict with any future server var
+WebServer configServer(80);  
 Preferences preferences;
 
 bool configMode = false;
@@ -208,31 +211,23 @@ void playAIDialogue(const char* text, bool slowScroll);
 void displayStaticInfo(const char* top, const char* bottom);
 int countPieces(char color);
 int calculateMaterial();
+bool isStalemate();
 
 int getPixelIndex(int row, int col) {
-  int rowStart = row * LEDS_PER_ROW; // LEDS_PER_ROW = 17
+  int mirroredCol = 7 - col;
+  int rowStart = row * LEDS_PER_ROW;
 
   if (row % 2 == 0) {
-    // Odd rows (row 0,2,4,6): snake goes LEFT to RIGHT physically
-    // a(0)-d(3) are on the LEFT segment (indices 0,2,4,6)
-    // e(4)-h(7) are on the RIGHT segment (indices 9,11,13,15)
-    if (col <= 3) {
-      // a=0, b=2, c=4, d=6
-      return rowStart + (col * 2);
+    if (mirroredCol <= 3) {
+      return rowStart + (mirroredCol * 2);
     } else {
-      // e=9, f=11, g=13, h=15
-      return rowStart + 9 + ((col - 4) * 2);
+      return rowStart + 9 + ((mirroredCol - 4) * 2);
     }
   } else {
-    // Even rows (row 1,3,5,7): snake goes RIGHT to LEFT physically
-    // h(7)-e(4) are on the LEFT segment, reversed: h=0, g=2, f=4, e=6
-    // d(3)-a(0) are on the RIGHT segment, reversed: d=9, c=11, b=13, a=15
-    if (col >= 4) {
-      // h=0, g=2, f=4, e=6
-      return rowStart + ((7 - col) * 2);
+    if (mirroredCol >= 4) {
+      return rowStart + ((7 - mirroredCol) * 2);
     } else {
-      // d=9, c=11, b=13, a=15
-      return rowStart + 9 + ((3 - col) * 2);
+      return rowStart + 9 + ((3 - mirroredCol) * 2);
     }
   }
 }
@@ -471,6 +466,14 @@ void executeAIMove() {
   board[toRow][toCol] = piece;
   board[fromRow][fromCol] = ' ';
 
+  // Track en passant possibility
+  enPassantCol = -1;
+  enPassantRow = -1;
+  if ((piece == 'p' || piece == 'P') && abs(toRow - fromRow) == 2) {
+    enPassantCol = fromCol;
+    enPassantRow = (fromRow + toRow) / 2;
+  }
+
   if ((piece == 'K' || piece == 'k') && abs(toCol - fromCol) == 2) {
     int rookRow = (piece == 'K') ? 0 : 7;
     if (toCol == 6) { // Kingside
@@ -505,14 +508,13 @@ void executeAIMove() {
   whiteTurn = !whiteTurn;
   p1Turn = !p1Turn;
   
-  // Check for checkmate
+// Check for checkmate / stalemate / 50-move rule after AI move
   if (isKingInCheck('w')) {
     if (isCheckmate('w')) {
       Serial.println("\n*** CHECKMATE! AI WINS! ***");
       gameOver = true;
       winner = 'b';
       displayStaticInfo("CHECKMATE!", "AI Wins!");
-      
       for (int i = 0; i < 5; i++) {
         fill_solid(leds, LED_COUNT, CRGB::Purple);
         FastLED.show();
@@ -521,8 +523,11 @@ void executeAIMove() {
         FastLED.show();
         delay(300);
       }
-    } 
-     else if (isStalemate('w')) {
+    } else {
+      Serial.println("CHECK!");
+      displayStaticInfo("WARNING!", "You're in Check!");
+    }
+  } else if (isStalemate('w')) {
     Serial.println("\n*** STALEMATE! DRAW! ***");
     gameOver = true;
     winner = ' ';
@@ -532,8 +537,7 @@ void executeAIMove() {
       FastLED.show(); delay(300);
       FastLED.clear(); FastLED.show(); delay(300);
     }
-  } 
-  else if (halfMoveClock >= 100) {
+  } else if (halfMoveClock >= 100) {
     Serial.println("\n*** DRAW BY 50-MOVE RULE! ***");
     gameOver = true;
     winner = ' ';
@@ -542,14 +546,6 @@ void executeAIMove() {
       fill_solid(leds, LED_COUNT, CRGB::Yellow);
       FastLED.show(); delay(300);
       FastLED.clear(); FastLED.show(); delay(300);
-    }
-  }
-    
-    
-    
-    else {
-      Serial.println("CHECK!");
-      displayStaticInfo("WARNING!", "You're in Check!");
     }
   }
   
@@ -580,6 +576,8 @@ char pieceColor = (piece >= 'a' && piece <= 'z') ? 'b' : 'w';
     sensorPrev[row][col] = true;
     return;
   }
+  moveConfirmedByButton = false;
+
 
   Serial.print("Piece lifted from ");
   Serial.print((char)('a' + col));
@@ -625,6 +623,16 @@ char pieceColor = (piece >= 'a' && piece <= 'z') ? 'b' : 'w';
 
   Serial.print("Possible moves: ");
   Serial.println(legalMoveCount);
+
+    // ADD THIS BLOCK
+  if (legalMoveCount == 0) {
+    Serial.println("No legal moves for this piece. Returning.");
+    sensorState[row][col] = true;
+    sensorPrev[row][col] = true;
+    FastLED.clear();
+    FastLED.show();
+    return;
+  }
 
   FastLED.clear();
   setSquareColor(row, col, ORIGIN_COLOR);
@@ -1008,19 +1016,33 @@ bool isKingInCheck(char kingColor) {
 bool wouldMoveLeaveKingInCheck(int fromRow, int fromCol, int toRow, int toCol) {
   char piece = board[fromRow][fromCol];
   char capturedPiece = board[toRow][toCol];
-  
+
+  // Simulate the move
   board[toRow][toCol] = piece;
   board[fromRow][fromCol] = ' ';
-  
+
+  // Handle en passant: also remove the captured pawn
+  int epCaptureRow = -1;
+  char epCapturedPawn = ' ';
+  if ((piece == 'P' || piece == 'p') && toCol != fromCol && capturedPiece == ' ') {
+    // Diagonal pawn move to an empty square = en passant
+    epCaptureRow = (piece == 'P') ? toRow - 1 : toRow + 1;
+    epCapturedPawn = board[epCaptureRow][toCol];
+    board[epCaptureRow][toCol] = ' ';
+  }
+
   char pieceColor = (piece >= 'a' && piece <= 'z') ? 'b' : 'w';
   bool inCheck = isKingInCheck(pieceColor);
-  
+
+  // Undo the move
   board[fromRow][fromCol] = piece;
   board[toRow][toCol] = capturedPiece;
-  
+  if (epCaptureRow != -1) {
+    board[epCaptureRow][toCol] = epCapturedPawn;  // restore captured pawn
+  }
+
   return inCheck;
 }
-
 bool isCheckmate(char kingColor) {
   if (!isKingInCheck(kingColor)) return false;
   
@@ -1234,6 +1256,31 @@ else if (cmd == "PORTAL") {
     delay(500);
     ESP.restart();
 }
+else if (cmd == "HELP") {
+  Serial.println("\n=== Wokwi Test Commands ===");
+  Serial.println("LIFT e2      - Lift piece from e2");
+  Serial.println("PLACE e4     - Place piece on e4");
+  Serial.println("MOVE e2 e4   - Complete move");
+  Serial.println("BOARD        - Show current board");
+  Serial.println("LEDS         - Show LED pattern");
+  Serial.println("ANIM         - Test start animation");
+  Serial.println("FIRE         - Test firework animation");
+  Serial.println("PW           - Press White's button");
+  Serial.println("PB           - Press Black's button");
+  Serial.println("Portal       - Open wifi Portal");
+  
+
+  Serial.println("HELP         - Show this help");
+  Serial.println("===========================\n");
+}
+else if (cmd == "FIRE") {
+  Serial.println("Playing firework animation...");
+  fireworkAnimation();
+}
+else if (cmd == "ANIM") {
+  Serial.println("Playing start game animation...");
+  startGameAnimation();
+}
   }
 }
 // HTML with Background Saving + Test Button
@@ -1251,42 +1298,106 @@ const char* htmlPage = R"rawliteral(
         input, select, button { width: 100%; padding: 12px; margin: 8px 0; border-radius: 5px; border: none; box-sizing: border-box; font-size: 16px; }
         button { background: #00ff88; font-weight: bold; cursor: pointer; color: black; }
         .game-btn { background: #00d4ff; }
-        .test-btn { background: #ff9f00; margin-top: 10px; }
+        .restart-btn { background: #ff4444; margin-top: 10px; color: white; }
+        .status { font-size: 0.9rem; margin-top: 8px; padding: 6px; border-radius: 4px; }
+        .ok  { background: #1a3a1a; color: #00ff88; }
+        .err { background: #3a1a1a; color: #ff4444; }
     </style>
 </head>
 <body>
     <div class="card">
         <h2>SkyeKnet Setup</h2>
-           <h3>🤖 Smart Chess Board 🤖</h3>
+        <h3>🤖 Smart Chess Board 🤖</h3>
+
         <div class="segment">
             <span class="label">Network</span>
-            <form onsubmit="saveData(event, '/save-wifi')">
-                <input name="ssid" placeholder="WiFi Name" required>
-                <input name="pass" type="password" placeholder="Password" required>
-                <button type="submit">Save WiFi</button>
-            </form>
+            <input id="ssid" placeholder="WiFi Name">
+            <input id="pass" type="password" placeholder="Password">
+            <button onclick="saveWifi()">Save WiFi</button>
+            <div id="wifi-status" class="status" style="display:none"></div>
         </div>
+
         <div class="segment">
             <span class="label">Game Config</span>
-            <form onsubmit="saveData(event, '/save-game')">
-                <select name="mode"><option value="pva">Player v AI</option><option value="pvp">Player v Player</option></select>
-                <select name="difficulty"><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select>
-                <button type="submit" class="game-btn">Save Settings</button>
-            </form>
+            <select id="mode">
+                <option value="pva">Player v AI</option>
+                <option value="pvp">Player v Player</option>
+            </select>
+            <select id="difficulty">
+                <option value="easy">Easy</option>
+                <option value="medium">Medium</option>
+                <option value="hard">Hard</option>
+            </select>
+            <button class="game-btn" onclick="saveGame()">Save Settings</button>
+            <div id="game-status" class="status" style="display:none"></div>
         </div>
-        <button class="test-btn" onclick="testConnection()">Test Router Connection</button>
-        <p id="status" style="font-size: 0.9rem; color: #aaa;"></p>
+
+        <button class="restart-btn" onclick="saveAndRestart()">💾 Save All & Restart</button>
+        <div id="restart-status" class="status" style="display:none"></div>
     </div>
+
     <script>
-    function saveData(event, url) {
-        event.preventDefault();
-        const formData = new FormData(event.target);
-        fetch(url, { method: 'POST', body: formData })
-            .then(response => { if(response.ok) alert('Settings Saved to ESP32 Flash!'); });
+    // Pre-fill current saved settings on page load
+fetch('/get-settings')
+    .then(r => r.json())
+    .then(data => {
+        if (data.mode)       document.getElementById('mode').value = data.mode;
+        if (data.difficulty) document.getElementById('difficulty').value = data.difficulty;
+        if (data.ssid)       document.getElementById('ssid').value = data.ssid;
+    });
+
+    function saveWifi() {
+        const el = document.getElementById('wifi-status');
+        el.style.display = 'block'; el.className = 'status';
+        el.innerText = 'Saving...';
+        const fd = new FormData();
+        fd.append('ssid', document.getElementById('ssid').value);
+        fd.append('pass', document.getElementById('pass').value);
+        fetch('/save-wifi', { method: 'POST', body: fd })
+            .then(() => { el.className = 'status ok'; el.innerText = '✓ WiFi saved.'; })
+            .catch(() => { el.className = 'status err'; el.innerText = '✗ Failed.'; });
     }
-    function testConnection() {
-        document.getElementById('status').innerText = "Testing... Check Serial Monitor";
-        fetch('/test-wifi');
+
+    function saveGame() {
+        const el = document.getElementById('game-status');
+        el.style.display = 'block'; el.className = 'status';
+        el.innerText = 'Saving...';
+        const fd = new FormData();
+        fd.append('mode', document.getElementById('mode').value);
+        fd.append('difficulty', document.getElementById('difficulty').value);
+        fetch('/save-game', { method: 'POST', body: fd })
+            .then(r => r.json())
+            .then(data => {
+                el.className = 'status ok';
+                el.innerText = '✓ Saved! Mode: ' + data.mode + ' | Diff: ' + data.difficulty;
+            })
+            .catch(() => { el.className = 'status err'; el.innerText = '✗ Failed.'; });
+    }
+
+    function saveAndRestart() {
+        const el = document.getElementById('restart-status');
+        el.style.display = 'block'; el.className = 'status';
+        el.innerText = 'Saving all & rebooting...';
+
+        // Save both WiFi and game settings first, then reboot
+        const wifiFd = new FormData();
+        wifiFd.append('ssid', document.getElementById('ssid').value);
+        wifiFd.append('pass', document.getElementById('pass').value);
+
+        const gameFd = new FormData();
+        gameFd.append('mode', document.getElementById('mode').value);
+        gameFd.append('difficulty', document.getElementById('difficulty').value);
+
+        Promise.all([
+            fetch('/save-wifi', { method: 'POST', body: wifiFd }),
+            fetch('/save-game', { method: 'POST', body: gameFd })
+        ])
+        .then(() => fetch('/save-restart', { method: 'POST' }))
+        .then(() => {
+            el.className = 'status ok';
+            el.innerText = '✓ Rebooting... reconnect in 5s';
+        })
+        .catch(() => { el.className = 'status err'; el.innerText = '✗ Failed.'; });
     }
     </script>
 </body>
@@ -1304,7 +1415,7 @@ void printCurrentSettings() {
 
     Serial.println("\n--- Current Stored Settings ---");
     Serial.print("SSID: "); Serial.println(ssid);
-    Serial.print("PASS: "); Serial.println(password);
+    Serial.print("PASS: "); Serial.println(pass);
     Serial.print("MODE: "); Serial.println(gameMode);
     Serial.print("DIFF: "); Serial.println(difficulty);
     Serial.println("-------------------------------\n"); 
@@ -1317,28 +1428,46 @@ void handleSaveGame() {
     preferences.putString("diff", configServer.arg("difficulty"));
     preferences.end();
 
-    // Also apply to runtime variables
-    gameMode = configServer.arg("mode");
+    gameMode   = configServer.arg("mode");
     difficulty = configServer.arg("difficulty");
     isAIPlaying = (gameMode != "pvp");
 
-    configServer.send(200, "text/plain", "OK");
+    Serial.println("Game settings saved — Mode: " + gameMode + " | Diff: " + difficulty);
+    
+    // Send back updated values so the page reflects current state
+    String response = "{\"mode\":\"" + gameMode + "\",\"difficulty\":\"" + difficulty + "\"}";
+    configServer.send(200, "application/json", response);
 }
 void handleSaveWifi() {
+    String newSSID = configServer.arg("ssid");
+    String newPass = configServer.arg("pass");
+
+    // Only overwrite if the user actually provided values
+    if (newSSID.length() == 0) {
+        Serial.println("WiFi fields empty — keeping existing credentials.");
+        configServer.send(200, "text/plain", "OK");
+        return;
+    }
+
     preferences.begin("chess-cfg", false);
-    preferences.putString("ssid", configServer.arg("ssid"));
-    preferences.putString("pass", configServer.arg("pass"));
+    preferences.putString("ssid", newSSID);
+    preferences.putString("pass", newPass);
     preferences.end();
 
-    ssid     = configServer.arg("ssid");
-    password = configServer.arg("pass");
+    ssid     = newSSID;
+    password = newPass;
 
+    Serial.println("WiFi credentials saved: " + ssid);
     configServer.send(200, "text/plain", "OK");
-    printCurrentSettings();
-    
-    Serial.println("WiFi saved! Rebooting into chess mode...");
-    delay(1000);
-    ESP.restart();  // <-- this is the fix
+}
+
+void handleSaveAndRestart() {
+    // Save whatever is currently in preferences (already saved by individual handlers)
+    // Just reboot — all values are already written to flash
+    configServer.send(200, "text/plain", "Rebooting...");
+    Serial.println("Save & Restart triggered. Rebooting now.");
+    delay(500);
+    ESP.restart();
 }
 void handleTestWifi() {
     configServer.send(200, "text/plain", "Testing");
@@ -1420,6 +1549,13 @@ void setup() {
     configServer.on("/", []() { configServer.send(200, "text/html", htmlPage); });
     configServer.on("/save-wifi", HTTP_POST, handleSaveWifi);
     configServer.on("/save-game", HTTP_POST, handleSaveGame);
+    configServer.on("/save-restart", HTTP_POST, handleSaveAndRestart);
+    configServer.on("/get-settings", []() {
+        String json = "{\"mode\":\"" + gameMode + 
+                      "\",\"difficulty\":\"" + difficulty + 
+                      "\",\"ssid\":\"" + ssid + "\"}";
+        configServer.send(200, "application/json", json);
+    });
     configServer.on("/test-wifi", handleTestWifi);
     configServer.onNotFound([]() {
       configServer.sendHeader("Location", "http://" + WiFi.softAPIP().toString(), true);
@@ -1655,21 +1791,23 @@ void loop() {
         if (!gameOver) displayClockInfo();
         break;
       }
-      case 3: {
+case 3: {
         if (gameOver) {
-          displayStaticInfo("CHECKMATE!", winner == 'w' ? "You Win!" : "AI Wins!");
+          if (winner == 'w') displayStaticInfo("CHECKMATE!", "White Wins!");
+          else if (winner == 'b') displayStaticInfo("CHECKMATE!", "Black Wins!");
+          else displayStaticInfo("DRAW!", "Stalemate/50mv");
         } else if (!gameStarted) {
           displayStaticInfo("Game Status:", "Press to Start");
         } else if (isKingInCheck('w')) {
-          displayStaticInfo("WARNING!", "You're in Check!");
+          displayStaticInfo("WARNING!", "White in Check!");
         } else if (isKingInCheck('b')) {
-          displayStaticInfo("AI Status:", "AI in Check!");
+          displayStaticInfo("WARNING!", "Black in Check!");
         } else if (p1Time == 0) {
-          displayStaticInfo("TIME UP!", "AI Wins!");
+          displayStaticInfo("TIME UP!", "Black Wins!");
           gameOver = true;
           winner = 'b';
         } else if (p2Time == 0) {
-          displayStaticInfo("TIME UP!", "You Win!");
+          displayStaticInfo("TIME UP!", "White Wins!");
           gameOver = true;
           winner = 'w';
         } else {
@@ -1940,17 +2078,60 @@ void promotionAnimation(int col) {
 void checkForPromotion(int targetRow, int targetCol, char piece) {
   if ((piece == 'P' && targetRow == 7) || (piece == 'p' && targetRow == 0)) {
     bool isWhite = (piece == 'P');
-    board[targetRow][targetCol] = isWhite ? 'Q' : 'q';
-    
     Serial.print(isWhite ? "White" : "Black");
     Serial.print(" pawn promoted to Queen at ");
     Serial.print((char)('a' + targetCol));
     Serial.println(isWhite ? "8" : "1");
     
     promotionAnimation(targetCol);
-    Serial.println("Auto-promoted to Queen.");
+    board[targetRow][targetCol] = isWhite ? 'Q' : 'q';
+    
+    Serial.println("Please replace the pawn with a queen piece");
+    int pixelIndex = getPixelIndex(targetRow, targetCol);
+
+    while (sensorState[targetRow][targetCol]) {
+      setSquareColor(targetRow, targetCol, PROMOTION_COLOR);
+      FastLED.show();
+      delay(250);
+      setSquareColor(targetRow, targetCol, CRGB::Black);
+      FastLED.show();
+      delay(250);
+      if (WOKWI_TEST_MODE) {
+        handleSerialCommands();  // ← ADD THIS
+      } else {
+        readSensors();
+      }
+    }
+
+    Serial.println("Pawn removed, please place a queen");
+
+    while (!sensorState[targetRow][targetCol]) {
+      setSquareColor(targetRow, targetCol, PROMOTION_COLOR);
+      FastLED.show();
+      delay(250);
+      setSquareColor(targetRow, targetCol, CRGB::Black);
+      FastLED.show();
+      delay(250);
+      if (WOKWI_TEST_MODE) {
+        handleSerialCommands();  // ← ADD THIS
+      } else {
+        readSensors();
+      }
+    }
+    
+    Serial.println("Queen placed, promotion complete");
+    
+    for (int i = 0; i < 3; i++) {
+      setSquareColor(targetRow, targetCol, PROMOTION_COLOR);
+      FastLED.show();
+      delay(100);
+      setSquareColor(targetRow, targetCol, CRGB::Black);
+      FastLED.show();
+      delay(100);
+    }
   }
 }
+
 
 void getPossibleMoves(int row, int col, int &moveCount, int moves[][2]) {
   moveCount = 0;
@@ -1993,7 +2174,7 @@ void getPossibleMoves(int row, int col, int &moveCount, int moves[][2]) {
             moveCount++;
           }
           
-          if (newCol == enPassantCol && newRow == enPassantRow) {
+          else if (newCol == enPassantCol && newRow == enPassantRow) {
             moves[moveCount][0] = newRow;
             moves[moveCount][1] = newCol;
             moveCount++;
