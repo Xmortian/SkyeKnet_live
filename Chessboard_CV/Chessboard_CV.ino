@@ -93,7 +93,7 @@ const char* api_url = "https://chess-api.com/v1";
 
 // LCD I2C pins (moved away from the camera pins 8/9)
 #define LCD_SDA 1
-#define LCD_SCL 14
+#define LCD_SCL 48
 
 // Live view AND scans use the same fixed size, so exposure stays stable and /capture answers instantly
 // XGA keeps the on-board processing fast and needs ~5 MB of the 8 MB PSRAM (your resize test: XGA = full-res results).
@@ -114,6 +114,7 @@ bool cameraReady = false;
 #define CV_FLIP_FILES  false             // --flip-files  (board read left/right reversed)
 #define CV_FLIP_RANKS  false             // --flip-ranks  (board read upside down)
 #define CV_TRIES       4                 // photos tried before giving up (hand / motion / board hidden)
+#define CV_DUAL_CORE   true              // frame A is processed on core 0 while core 1 handles frame B (falls back by itself if PSRAM is short)
 SemaphoreHandle_t scanMutex = NULL;      // one scan at a time; also guards the /scanview picture
 const unsigned long HOLD_MS = 800;       // button held this long = "show hints" (shorter = tap)
 char scanCol[8][8];                      // colour the last photo showed per square: 'w', 'b', or 0 = not known
@@ -261,7 +262,7 @@ void startServers() {
 bool initCamera() {
   camMutex = xSemaphoreCreateMutex();
 
-  camera_config_t config;
+  camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer   = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -293,6 +294,10 @@ bool initCamera() {
     Serial.printf("CAMERA INIT FAILED: 0x%x\n", err);
     return false;
   }
+  Serial.printf("PSRAM found: %d, size: %u\n", psramFound(), ESP.getPsramSize());
+  Serial.printf("Free PSRAM: %u, largest block: %u\n",
+                ESP.getFreePsram(), heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+  Serial.printf("Free heap: %u\n", ESP.getFreeHeap());
 
   sensor_t *sens = esp_camera_sensor_get();
   if (sens->id.PID == OV3660_PID) {
@@ -323,6 +328,7 @@ int fullMoveNumber = 1;
 TM1637Display display1(40, 41);   // moved (20/21 are USB / spare)
 TM1637Display display2(39, 38);
 LiquidCrystal_I2C lcd(0x27, 16, 2);
+bool lcdPresent = false;                 // set in setup(): false = no LCD answering, so all LCD drawing is skipped
 
 // Clock Variables
 #define START_TIME_SEC 1800
@@ -1065,6 +1071,7 @@ bool scanBoardCV(bool occ[8][8], bool unsure[8][8]) {
   cfg.flipFiles = CV_FLIP_FILES;
   cfg.flipRanks = CV_FLIP_RANKS;
   cfg.tries = CV_TRIES;
+  cfg.dualCore = CV_DUAL_CORE;
   cfg.maxW = CAP_W;
   cfg.maxH = CAP_H;
   bv::Result res;
@@ -1080,19 +1087,22 @@ bool scanBoardCV(bool occ[8][8], bool unsure[8][8]) {
   uint32_t find = tm.findA + tm.findB;
   uint32_t warp = tm.warpA + tm.warpB;
   Serial.println("[TIME] ============ SCAN TIMING (ms) ============");
-  Serial.printf("[TIME] result            : %s   attempts: %d   heap free %u, PSRAM free %u\n", ok ? "OK" : "FAILED", tm.attempts,
-                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  Serial.printf("[TIME] result            : %s   attempts: %d   heap free %u, PSRAM free %u (lowest ever %u)\n", ok ? "OK" : "FAILED", tm.attempts,
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), (unsigned)ESP.getMinFreePsram());
   Serial.printf("[TIME] LEDs off          : %lu\n", tLed - tStart);
   Serial.printf("[TIME] exposure settle   : %lu   (the fixed delay(250) in this function)\n", tSettled - tLed);
   Serial.printf("[TIME] CAMERA (%d frames) : %.0f   = fetch %.0f + JPEG decode %.0f + mutex wait %.0f\n", camFrames, ms(grab), ms(camTFetch), ms(camTDecode), ms(camTWaitMutex));
   Serial.printf("[TIME] find board        : %.0f   (frame A %.0f, frame B %.0f)\n", ms(find), ms(tm.findA), ms(tm.findB));
   Serial.printf("[TIME] warp to flat      : %.0f   (A gray %.0f, B colour %.0f)\n", ms(warp), ms(tm.warpA), ms(tm.warpB));
+  Serial.printf("[TIME] frame A blur      : %.0f   (dual-core only; single-core counts it in the motion check)\n", ms(tm.blurA));
+  Serial.printf("[TIME] stall waiting A   : %.0f   (dual-core only: time core 1 waited for core 0)\n", ms(tm.stallA));
   Serial.printf("[TIME] motion check      : %.0f\n", ms(tm.motion));
   Serial.printf("[TIME] checker pattern   : %.0f\n", ms(tm.checker));
   Serial.printf("[TIME] hand check        : %.0f\n", ms(tm.hand));
   Serial.printf("[TIME] occupancy + side  : %.0f\n", ms(tm.occupancy));
   Serial.printf("[TIME] debug picture     : %.0f\n", ms(tm.debug));
-  Serial.printf("[TIME] deliberate waits  : %.0f   (pauses between frames / retakes)\n", ms(tm.wait));
+  Serial.printf("[TIME] deliberate waits  : %.0f   (pauses after failed photos)\n", ms(tm.wait));
+  Serial.println("[TIME] NOTE: in dual-core mode find/warp/blur of frame A run IN PARALLEL, so the lines above add up to more than 'vision total'.");
   Serial.printf("[TIME] vision total      : %lu   (everything inside bv::scan, camera included)\n", tVision);
   Serial.printf("[TIME] BUTTON -> RESULT  : %lu\n", millis() - tStart);
   Serial.println("[TIME] ==========================================");
@@ -2160,6 +2170,8 @@ void loadConfig() {
 void setup() {
   Serial.begin(115200);
   delay(100);
+  Serial.printf("PSRAM size: %u (must be 8388608)\n", ESP.getPsramSize());
+  cameraReady = initCamera();          // moved here, before Wire / FastLED / Preferences
   Wire.begin(LCD_SDA, LCD_SCL);
 
   // Hardware init first
@@ -2174,10 +2186,15 @@ void setup() {
   display1.setBrightness(0x0f);
   display2.setBrightness(0x0f);
 
-  lcd.init();
-  lcd.backlight();
-  lcd.createChar(0, pawn);
-  scrollCredits();
+  Wire.beginTransmission(0x27);
+  lcdPresent = (Wire.endTransmission() == 0);
+  Serial.printf("LCD present: %d\n", lcdPresent);
+  if (lcdPresent) {
+    lcd.init();
+    lcd.backlight();
+    lcd.createChar(0, pawn);
+    scrollCredits();
+  }
 
   // Load saved config from flash
   loadConfig();
@@ -2206,11 +2223,13 @@ void setup() {
     });
     configServer.begin();
 
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Connect to WiFi:");
-    lcd.setCursor(0, 1);
-    lcd.print("SkyeKnet_Setup");
+    if (lcdPresent) {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Connect to WiFi:");
+      lcd.setCursor(0, 1);
+      lcd.print("SkyeKnet_Setup");
+    }
 
     Serial.println("No WiFi saved. Config portal active.");
     Serial.println("Connect to: SkyeKnet_Setup | Pass: chess123");
@@ -2219,8 +2238,6 @@ void setup() {
 
   // Credentials exist — attempt WiFi connection (both modes)
   configMode = false;
-  cameraReady = initCamera();
-  if (!cameraReady) Serial.println("Camera FAILED - in the Arduino IDE set Tools > PSRAM > OPI PSRAM");
 
   Serial.println("Connecting to WiFi...");
   WiFi.mode(WIFI_STA);
@@ -2241,11 +2258,13 @@ void setup() {
       Serial.println("Camera: http://" + WiFi.localIP().toString() + "/capture");
     }
     Serial.println("Board vision: on the ESP32 (no PC needed). Last scan picture: http://" + WiFi.localIP().toString() + "/scanview");
-    lcd.clear();
-    lcd.setCursor(0, 0);
-    lcd.print("Board IP:");
-    lcd.setCursor(0, 1);
-    lcd.print(WiFi.localIP().toString());
+    if (lcdPresent) {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Board IP:");
+      lcd.setCursor(0, 1);
+      lcd.print(WiFi.localIP().toString());
+    }
     delay(2500);
   } else {
     // WiFi failed — fine for PvP, AI moves just won't work
@@ -2253,12 +2272,14 @@ void setup() {
                                : "\nWiFi unavailable. PvP works fine offline.");
   }
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.write(0);
-  lcd.print(" CHESS ENGINE ");
-  lcd.setCursor(0, 1);
-  lcd.print(isAIPlaying ? "  AI MODE v1.0  " : "  PvP MODE v1.0 ");
+  if (lcdPresent) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.write(0);
+    lcd.print(" CHESS ENGINE ");
+    lcd.setCursor(0, 1);
+    lcd.print(isAIPlaying ? "  AI MODE v1.0  " : "  PvP MODE v1.0 ");
+  }
   delay(2000);
 
   if (isAIPlaying) {
@@ -2805,6 +2826,7 @@ void updateClock() {
 }
 
 void displayClockInfo() {
+  if (!lcdPresent) return;
   char line1[17], line2[17];
   sprintf(line1, isAIPlaying ? "You:  %02d:%02d" : "White:%02d:%02d", p1Time / 60, p1Time % 60);
   sprintf(line2, isAIPlaying ? "AI:   %02d:%02d" : "Black:%02d:%02d", p2Time / 60, p2Time % 60);
@@ -2819,6 +2841,7 @@ void displayClockInfo() {
 }
 
 void scrollCredits() {
+  if (!lcdPresent) return;
   String line1 = "    Made by     ";
   String line2 = "      Moutmayen Nafis & Abid Elhan      ";
   lcd.setCursor(0, 0);
@@ -2831,6 +2854,7 @@ void scrollCredits() {
 }
 
 void playAIDialogue(const char* text, bool slowScroll) {
+  if (!lcdPresent) return;
   String message = String(text);
   String paddedMessage = "                " + message + "                ";
   int scrollDelay = slowScroll ? 100 : 15;
@@ -2853,6 +2877,7 @@ void displayStaticInfo(const char* top, const char* bottom) {
     Serial.print("[LCD] "); Serial.print(top); Serial.print(" | "); Serial.println(bottom);
     lastTop = top; lastBottom = bottom;
   }
+  if (!lcdPresent) return;
   lcd.setCursor(0, 0);
   lcd.print("                ");
   lcd.setCursor(0, 0);

@@ -13,13 +13,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 #ifdef ARDUINO
 #include <Arduino.h>
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #define BV_LOG(...) Serial.printf(__VA_ARGS__)
 #define BV_DELAY_MS(ms) delay(ms)
+#define BV_YIELD() vTaskDelay(1)
 #define BV_NOW_US() ((uint32_t)micros())
+#define BV_FREE_PSRAM() ((size_t)ESP.getFreePsram())
+#define BV_LARGEST_PSRAM() ((size_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM))
 static void* bvAlloc(size_t n) {
   void* p = ps_malloc(n);
   return p ? p : malloc(n);
@@ -27,12 +33,16 @@ static void* bvAlloc(size_t n) {
 #else
 #include <unistd.h>
 #include <chrono>
+#include <thread>
 static uint32_t bvNowUs() {
   return (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 #define BV_NOW_US() bvNowUs()
+#define BV_FREE_PSRAM() ((size_t)1 << 30)
+#define BV_LARGEST_PSRAM() ((size_t)1 << 30)
 #define BV_LOG(...) printf(__VA_ARGS__)
 #define BV_DELAY_MS(ms) usleep((ms) * 1000)
+#define BV_YIELD() std::this_thread::yield()
 static void* bvAlloc(size_t n) { return malloc(n); }
 #endif
 
@@ -542,8 +552,8 @@ static void findBlobs(uint8_t* m, int w, int h, std::vector<Blob>& out) {
 // ===================================================================== board finding
 static bool orangeBlobs(const uint8_t* img, int w, int h, std::vector<Blob>& keep, double* cutOut) {
   const size_t N = (size_t)w * h;
-  Buf mask(N), sat(N);
-  if (!mask.p || !sat.p) return false;
+  Buf mask(N);                                                      // first holds the saturation of orange candidates (0 = none)
+  if (!mask.p) return false;
   int hist[256];
   memset(hist, 0, sizeof(hist));
   long cnt = 0;
@@ -551,20 +561,19 @@ static bool orangeBlobs(const uint8_t* img, int w, int h, std::vector<Blob>& kee
   const uint8_t* p = img;
   for (size_t i = 0; i < N; i++, p += 3) {
     int b = p[0], g = p[1], r = p[2];
-    uint8_t flag = 0;
+    uint8_t cand = 0;
     if (r > 80 && r >= g && r >= b) {                               // only reddish, bright pixels can be warm or orange
       int H, S, V;
       bgr2hsv(b, g, r, H, S, V);
       if ((H <= 25 || H >= 172) && V > 80) { if (cnt % 7 == 0) { hist[S]++; nh++; } cnt++; }
-      if (H >= 3 && H <= 25 && V >= 100) { flag = 1; sat.p[i] = (uint8_t)S; }
+      if (H >= 3 && H <= 25 && V >= 100 && S >= 45) cand = (uint8_t)S;   // the cut is never below 45
     }
-    mask.p[i] = flag;
+    mask.p[i] = cand;
   }
   double cut = cutFromHist(hist, nh);
   if (cutOut) *cutOut = cut;
   int cutI = (int)lrint(cut);
-  for (size_t i = 0; i < N; i++) if (mask.p[i] && sat.p[i] < cutI) mask.p[i] = 0;
-  sat.release();
+  for (size_t i = 0; i < N; i++) mask.p[i] = mask.p[i] >= cutI ? 1 : 0;
   morphRect(mask.p, w, h, true, 9);                               // MORPH_OPEN 9x9: erode ...
   morphRect(mask.p, w, h, false, 9);                              // ... then dilate
   std::vector<Blob> all;
@@ -1194,6 +1203,62 @@ Status analyzeFrame(const uint8_t* bgr, int w, int h, const Config& cfg, Result&
 static Timing g_tm;
 const Timing& lastTiming() { return g_tm; }
 
+namespace {
+// Frame A's whole job (find board, warp to gray, blur). Runs on core 0 in dual-core mode.
+struct FrameAJob {
+  const uint8_t* img;
+  int w, h;
+  uint8_t* wa;                                                         // WARP*WARP gray, blurred when done
+  Buf* imgOwner;                                                       // frame A pixels are freed as soon as they are warped
+  bool ok;
+  uint32_t tFind, tWarp, tBlur;
+  std::atomic<bool> imgFreed;                                          // set once frame A's big buffer is back in the pool
+};
+static void runFrameA(FrameAJob* j) {
+  uint32_t t0 = BV_NOW_US();
+  Mat3 Ha;
+  j->ok = findBoardHomography(j->img, j->w, j->h, Ha, nullptr);
+  uint32_t t1 = BV_NOW_US();
+  j->tFind = t1 - t0;
+  BV_YIELD();                                                          // let the idle task run (watchdog)
+  if (j->ok) warpGray(j->img, j->w, j->h, Ha, j->wa);
+  uint32_t t2 = BV_NOW_US();
+  j->tWarp = t2 - t1;
+  if (j->imgOwner) j->imgOwner->release();
+  j->imgFreed.store(true);
+  BV_YIELD();
+  if (j->ok) gaussBlur9(j->wa, WARP, WARP);
+  j->tBlur = BV_NOW_US() - t2;
+}
+#ifdef ARDUINO
+struct Launch { FrameAJob* job; SemaphoreHandle_t done; };
+static void jobTrampoline(void* p) {
+  Launch* L = (Launch*)p;
+  runFrameA(L->job);
+  xSemaphoreGive(L->done);
+  vTaskDelete(NULL);
+}
+static void startJob(Launch& L, FrameAJob* job) {
+  L.job = job;
+  L.done = xSemaphoreCreateBinary();
+  // priority 1 (same as loop()): at 0 the job would share core 0 with the idle task and run at half speed.
+  // runFrameA() yields between its stages so the idle task still feeds the watchdog; WiFi tasks run above it.
+  if (xTaskCreatePinnedToCore(jobTrampoline, "bvFrameA", 16384, &L, 1, NULL, 0) != pdPASS) {
+    runFrameA(job);
+    xSemaphoreGive(L.done);
+  }
+}
+static void waitJob(Launch& L) {
+  xSemaphoreTake(L.done, portMAX_DELAY);
+  vSemaphoreDelete(L.done);
+}
+#else
+struct Launch { FrameAJob* job; std::thread th; };
+static void startJob(Launch& L, FrameAJob* job) { L.job = job; L.th = std::thread(runFrameA, job); }
+static void waitJob(Launch& L) { L.th.join(); }
+#endif
+}  // namespace
+
 bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
   memset(&out, 0, sizeof(out));
   memset(&g_tm, 0, sizeof(g_tm));
@@ -1202,22 +1267,34 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
   g_debug = nullptr;
 
   const size_t frameBytes = (size_t)cfg.maxW * cfg.maxH * 3;
-  Buf img(frameBytes);
-  Buf warped((size_t)WARP * WARP * 3);
-  if (!img.p || !warped.p) { setReason(out, "out of memory", "Scan failed"); BV_LOG("[vision] out of memory\n"); return false; }
+  Buf img(frameBytes);                                                 // frame A (serial mode: also frame B)
+  Buf imgB;                                                            // frame B in dual-core mode
+  Buf warped;                                                          // allocated just before it is needed
+  if (!img.p) { BV_LOG("[vision] OUT OF MEMORY allocating frame buffer: PSRAM free %u\n", (unsigned)BV_FREE_PSRAM()); setReason(out, "out of memory", "Scan failed"); return false; }
 
   static int rbOrder = -1;                                             // -1 unknown, 0 decoder gives BGR, 1 gives RGB (swap)
+  // Dual-core needs the colour order known (first scan after boot is serial) and ~7.3 MB of PSRAM at the peak.
+  bool dual = false;
+  if (cfg.dualCore && rbOrder >= 0 && BV_FREE_PSRAM() >= frameBytes + 4 * (size_t)WARP * WARP + 300000 && imgB.alloc(frameBytes)) dual = true;
+  BV_LOG("[vision] mode: %s\n", dual ? "dual-core (frame A on core 0)" : "single-core");
+
   char lastMsg[64] = "no frame";
   const char* lastShort = "Camera error";
+  auto oom = [&](const char* what) {
+    BV_LOG("[vision] OUT OF MEMORY allocating %s: PSRAM free %u, largest block %u\n", what, (unsigned)BV_FREE_PSRAM(), (unsigned)BV_LARGEST_PSRAM());
+    setReason(out, "out of memory", "Scan failed");
+    return false;
+  };
 
   Timing at;                                                           // timing of the current attempt
+  memset(&at, 0, sizeof(at));
   uint32_t tp = 0;
   auto lap = [&](uint32_t& slot) { uint32_t n = BV_NOW_US(); slot += n - tp; tp = n; };
   auto report = [&](int attempt, const char* result) {                 // one line per attempt + add to the scan totals
-    BV_LOG("[TIME] attempt %d (ms): grabA %.0f findA %.0f warpA %.0f | wait %.0f | grabB %.0f findB %.0f warpB %.0f | motion %.0f checker %.0f hand %.0f -> %s\n",
-           attempt, at.grabA / 1000.0, at.findA / 1000.0, at.warpA / 1000.0, at.wait / 1000.0, at.grabB / 1000.0, at.findB / 1000.0,
-           at.warpB / 1000.0, at.motion / 1000.0, at.checker / 1000.0, at.hand / 1000.0, result);
-    g_tm.grabA += at.grabA; g_tm.findA += at.findA; g_tm.warpA += at.warpA; g_tm.wait += at.wait;
+    BV_LOG("[TIME] attempt %d (ms): grabA %.0f findA %.0f warpA %.0f blurA %.0f | grabB %.0f findB %.0f warpB %.0f | stallA %.0f motion %.0f checker %.0f hand %.0f | wait %.0f -> %s\n",
+           attempt, at.grabA / 1000.0, at.findA / 1000.0, at.warpA / 1000.0, at.blurA / 1000.0, at.grabB / 1000.0, at.findB / 1000.0,
+           at.warpB / 1000.0, at.stallA / 1000.0, at.motion / 1000.0, at.checker / 1000.0, at.hand / 1000.0, at.wait / 1000.0, result);
+    g_tm.grabA += at.grabA; g_tm.findA += at.findA; g_tm.warpA += at.warpA; g_tm.blurA += at.blurA; g_tm.stallA += at.stallA; g_tm.wait += at.wait;
     g_tm.grabB += at.grabB; g_tm.findB += at.findB; g_tm.warpB += at.warpB;
     g_tm.motion += at.motion; g_tm.checker += at.checker; g_tm.hand += at.hand;
     g_tm.attempts = attempt;
@@ -1232,17 +1309,17 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
     lap(at.wait);
     report(attempt, msg);
   };
-  auto getFrame = [&](int* w, int* h) {
-    if (!grab(img.p, cfg.maxW, cfg.maxH, w, h, ctx)) return false;
-    if (rbOrder == 1) swapRB(img.p, (size_t)*w * *h);
+  auto getFrame = [&](uint8_t* buf, int* w, int* h) {
+    if (!grab(buf, cfg.maxW, cfg.maxH, w, h, ctx)) return false;
+    if (rbOrder == 1) swapRB(buf, (size_t)*w * *h);
     return true;
   };
-  auto find = [&](int w, int h, Mat3& H) {
-    if (findBoardHomography(img.p, w, h, H, nullptr)) { if (rbOrder < 0) rbOrder = 0; return true; }
+  auto find = [&](uint8_t* buf, int w, int h, Mat3& H) {
+    if (findBoardHomography(buf, w, h, H, nullptr)) { if (rbOrder < 0) rbOrder = 0; return true; }
     if (rbOrder < 0) {                                                 // maybe the decoder delivers RGB instead of BGR
-      swapRB(img.p, (size_t)w * h);
-      if (findBoardHomography(img.p, w, h, H, nullptr)) { rbOrder = 1; BV_LOG("[vision] decoder gives RGB, swapping R/B\n"); return true; }
-      swapRB(img.p, (size_t)w * h);
+      swapRB(buf, (size_t)w * h);
+      if (findBoardHomography(buf, w, h, H, nullptr)) { rbOrder = 1; BV_LOG("[vision] decoder gives RGB, swapping R/B\n"); return true; }
+      swapRB(buf, (size_t)w * h);
     }
     return false;
   };
@@ -1250,38 +1327,86 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
   for (int attempt = 1; attempt <= cfg.tries; attempt++) {
     int w = 0, h = 0;
     memset(&at, 0, sizeof(at));
+    if (dual && !img.p && !img.alloc(frameBytes)) return oom("frame A");
     Buf wa((size_t)WARP * WARP);
-    if (!wa.p) { setReason(out, "out of memory", "Scan failed"); return false; }
-    // ---- frame A: only its flat gray picture is kept (for the motion check)
-    tp = BV_NOW_US();
-    bool haveA = getFrame(&w, &h);
-    lap(at.grabA);
-    bool haOk = false;
-    if (haveA) {
-      Mat3 Ha;
-      haOk = find(w, h, Ha);
-      lap(at.findA);
-      if (haOk) warpGray(img.p, w, h, Ha, wa.p);
-      lap(at.warpA);
-    }
-    if (cfg.frameGapMs > 0) BV_DELAY_MS(cfg.frameGapMs);
-    lap(at.wait);
-    // ---- frame B: the one that gets analysed
-    if (!haveA || !getFrame(&w, &h)) { lap(at.grabB); fail(attempt, "camera returned no frame", "Camera error"); continue; }
-    lap(at.grabB);
+    if (!wa.p) return oom("motion picture A");
+    uint8_t* cur = img.p;                                              // pixels of frame B
     Mat3 H;
-    bool hbOk = haOk && find(w, h, H);
-    lap(at.findB);
-    if (!hbOk) { fail(attempt, "board not found (covered?)", "Board not found"); continue; }
-    warpBGR(img.p, w, h, H, warped.p);
-    lap(at.warpB);
+    bool aBlurred = false;
+
+    if (dual) {
+      // ---- frame A: decoded here, everything else about it happens on core 0
+      tp = BV_NOW_US();
+      bool haveA = getFrame(img.p, &w, &h);
+      lap(at.grabA);
+      if (!haveA) { fail(attempt, "camera returned no frame", "Camera error"); continue; }
+      FrameAJob job;
+      job.img = img.p; job.w = w; job.h = h; job.wa = wa.p; job.imgOwner = &img; job.ok = false;
+      job.tFind = job.tWarp = job.tBlur = 0; job.imgFreed.store(false);
+      Launch L;
+      startJob(L, &job);
+      bool joined = false;
+      auto joinA = [&]() {
+        if (joined) return;
+        uint32_t t0 = BV_NOW_US();
+        waitJob(L);
+        joined = true;
+        at.stallA += BV_NOW_US() - t0;
+        at.findA = job.tFind; at.warpA = job.tWarp; at.blurA = job.tBlur;
+        tp = BV_NOW_US();
+      };
+      // ---- frame B, in parallel
+      int wB = 0, hB = 0;
+      tp = BV_NOW_US();
+      bool haveB = getFrame(imgB.p, &wB, &hB);
+      lap(at.grabB);
+      if (!haveB) { joinA(); fail(attempt, "camera returned no frame", "Camera error"); continue; }
+      bool hbOk = findBoardHomography(imgB.p, wB, hB, H, nullptr);
+      lap(at.findB);
+      if (!hbOk) { joinA(); fail(attempt, "board not found (covered?)", "Board not found"); continue; }
+      // The flat-board buffer needs one big contiguous block: wait until core 0 has freed frame A's pixels (~at the same time).
+      while (!job.imgFreed.load()) { BV_YIELD(); }
+      lap(at.stallA);
+      if (!warped.p && !warped.alloc((size_t)WARP * WARP * 3)) { joinA(); return oom("flat board buffer"); }
+      warpBGR(imgB.p, wB, hB, H, warped.p);
+      lap(at.warpB);
+      joinA();                                                         // blur of frame A done
+      if (!job.ok) { fail(attempt, "board not found (covered?)", "Board not found"); continue; }
+      cur = imgB.p; w = wB; h = hB;
+      aBlurred = true;
+    } else {
+      // ---- frame A: only its flat gray picture is kept (for the motion check)
+      tp = BV_NOW_US();
+      bool haveA = getFrame(img.p, &w, &h);
+      lap(at.grabA);
+      bool haOk = false;
+      if (haveA) {
+        Mat3 Ha;
+        haOk = find(img.p, w, h, Ha);
+        lap(at.findA);
+        if (haOk) warpGray(img.p, w, h, Ha, wa.p);
+        lap(at.warpA);
+      }
+      if (cfg.frameGapMs > 0) BV_DELAY_MS(cfg.frameGapMs);
+      lap(at.wait);
+      // ---- frame B: the one that gets analysed
+      if (!haveA || !getFrame(img.p, &w, &h)) { lap(at.grabB); fail(attempt, "camera returned no frame", "Camera error"); continue; }
+      lap(at.grabB);
+      bool hbOk = haOk && find(img.p, w, h, H);
+      lap(at.findB);
+      if (!hbOk) { fail(attempt, "board not found (covered?)", "Board not found"); continue; }
+      if (!warped.p && !warped.alloc((size_t)WARP * WARP * 3)) return oom("flat board buffer");
+      warpBGR(img.p, w, h, H, warped.p);
+      lap(at.warpB);
+    }
 
     // ---- motion: the two frames must match on the board
     {
+      tp = BV_NOW_US();
       Buf wbg((size_t)WARP * WARP);
-      if (!wbg.p) { setReason(out, "out of memory", "Scan failed"); return false; }
+      if (!wbg.p) return oom("motion picture B");
       toGray(warped.p, wbg.p, (size_t)WARP * WARP);
-      gaussBlur9(wa.p, WARP, WARP);
+      if (!aBlurred) gaussBlur9(wa.p, WARP, WARP);
       gaussBlur9(wbg.p, WARP, WARP);
       long moved = 0;
       for (size_t i = 0, N = (size_t)WARP * WARP; i < N; i++) if (abs((int)wa.p[i] - (int)wbg.p[i]) > 25) moved++;
@@ -1309,7 +1434,7 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
       continue;
     }
     // ---- hand
-    double hand = handCheck(img.p, w, h, H, parity);
+    double hand = handCheck(cur, w, h, H, parity);
     lap(at.hand);
     if (hand >= cfg.handMin) {
       char m[64];
@@ -1319,7 +1444,8 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out) {
     }
     report(attempt, "clear board");
     // ---- clear board: analyse it
-    img.release();                                                     // the photo is no longer needed
+    img.release();                                                     // the photos are no longer needed
+    imgB.release();
     tp = BV_NOW_US();
     Sq sq[64];
     analyzeOccupancy(warped.p, parity, warpCut, cfg.mode, sq);

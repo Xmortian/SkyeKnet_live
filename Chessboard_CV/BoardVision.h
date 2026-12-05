@@ -22,6 +22,7 @@ struct Config {
   bool  flipRanks = false;                // --flip-ranks
   int   tries     = 4;                    // photos tried before giving up (--tries)
   float waitS     = 0.5f;                 // pause after a failed photo before the retake
+  bool  dualCore  = true;                 // process frame A on core 0 while core 1 handles frame B (needs ~7.3 MB PSRAM, else falls back)
   int   frameGapMs = 0;                   // extra pause between frame A and B (processing A already takes seconds)
   float handMin   = 0.65f;                // skin area (board squares) that counts as "hand in frame"
   int   maxW      = 1024;                 // largest frame the grab function can deliver
@@ -48,6 +49,7 @@ bool scan(GrabFn grab, void* ctx, const Config& cfg, Result& out);
 // Time spent in each stage of the last scan(), in MICROSECONDS, summed over all attempts (retakes).
 struct Timing {
   uint32_t grabA, findA, warpA;           // frame A: camera + JPEG decode, board finding, warp to gray
+  uint32_t blurA, stallA;                 // dual-core only: frame A blur on core 0, time core 1 had to wait for it
   uint32_t wait;                          // deliberate pauses (between frames, after a failed attempt)
   uint32_t grabB, findB, warpB;           // frame B: camera + decode, board finding, warp to colour
   uint32_t motion, checker, hand;         // blur + frame compare, checker pattern, hand check
